@@ -12,7 +12,7 @@ from google import genai
 from pydantic import BaseModel, Field
 
 DB = Path(__file__).parent / "kino.db"
-MODEL = "gemini-flash-lite-latest"
+MODEL = "gemini-3.5-flash-lite"
 
 st.set_page_config(page_title="Кіно: панель (PY-C4Q)", layout="wide")
 
