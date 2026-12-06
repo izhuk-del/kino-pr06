@@ -1,15 +1,80 @@
-"""Панель над kino.db (варіант PY-C4Q / PR06-C5R)."""
+"""Панель над kino.db та AI-аналіз відгуків (варіант PY-C4Q / PR07-C2U)."""
 
 import sqlite3
 from datetime import date
+from enum import Enum
 from pathlib import Path
+
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+from google import genai
+from pydantic import BaseModel, Field
 
 DB = Path(__file__).parent / "kino.db"
+MODEL = "gemini-flash-lite-latest"
 
 st.set_page_config(page_title="Кіно: панель (PY-C4Q)", layout="wide")
+
+
+class Tonalnist(str, Enum):
+    POZYTYVNYI = "позитивний"
+    NEITRALNYI = "нейтральний"
+    NEHATYVNYI = "негативний"
+
+
+class Audytoria(str, Enum):
+    USIM = "усім"
+    POTSINOVUVACHAM = "поціновувачам"
+    NIKOMU = "нікому"
+    VAZHKO_SKAZATY = "важко сказати"
+
+
+class AnalizVidhukuC2U(BaseModel):
+    pidstava: str = Field(
+        description="дослівна цитата з відгуку, на якій ґрунтується висновок"
+    )
+    tonalnist: Tonalnist
+    audytoria: Audytoria | None = Field(
+        default=None,
+        description="кому автор радить фільм; null, якщо зі тексту незрозуміло",
+    )
+    temy: list[str] = Field(
+        min_length=2,
+        max_length=4,
+        description="теми, яких торкається відгук (від 2 до 4 тем)",
+    )
+    mistyt_spoiler: bool = Field(
+        description="чи розкриває відгук сюжетні повороти"
+    )
+
+
+SYSTEM_C2U = """Ти аналітик відгуків про фільми. Працюєш українською.
+Спирайся тільки на текст відгуку. Не вигадуй фактів; якщо значення для поля невідоме — поверни null.
+Жодних пояснень поза полями схеми."""
+
+
+@st.cache_resource
+def klijent() -> genai.Client:
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def analiz_vidhuku(text: str) -> AnalizVidhukuC2U | None:
+    try:
+        resp = klijent().models.generate_content(
+            model=MODEL,
+            contents=f"Відгук про фільм:\n{text}",
+            config={
+                "system_instruction": SYSTEM_C2U,
+                "response_mime_type": "application/json",
+                "response_schema": AnalizVidhukuC2U,
+                "temperature": 0.0,
+                "max_output_tokens": 500,
+            },
+        )
+        return resp.parsed
+    except Exception:
+        return None
 
 
 @st.cache_resource
@@ -105,7 +170,7 @@ def chytaty_po_misyatsyakh(
     return pd.read_sql(zapyt, zyednannya(), params=params)
 
 
-st.title("Кіно: аналітична панель (варіант PY-C4Q / PR06-C5R)")
+st.title("Кіно: аналітична панель (варіант PY-C4Q / PR07-C2U)")
 
 if "dodano_nagorod" not in st.session_state:
     st.session_state["dodano_nagorod"] = 0
@@ -172,15 +237,18 @@ c1.metric("Кількість різних режисерів у вибірці"
 c2.metric("Фільмів у вибірці", len(df))
 c3.metric("Усього нагород у вибірці", int(df["nagorod"].sum()) if not df.empty else 0)
 
-if df.empty:
-    st.info("За обраними фільтрами фільмів не знайдено. Змініть параметри у бічній панелі.")
-else:
-    tab_dani, tab_grafiky = st.tabs(["Дані", "Графіки"])
+tab_dani, tab_grafiky, tab_ai = st.tabs(["Дані", "Графіки", "Аналіз відгуку"])
 
-    with tab_dani:
+with tab_dani:
+    if df.empty:
+        st.info("За обраними фільтрами фільмів не знайдено. Змініть параметри у бічній панелі.")
+    else:
         st.dataframe(df, width="stretch")
 
-    with tab_grafiky:
+with tab_grafiky:
+    if df.empty:
+        st.info("За обраними фільтрами фільмів не знайдено. Змініть параметри у бічній панелі.")
+    else:
         st.subheader("Топ-10 фільмів за кількістю глядачів")
         top10 = df.nlargest(10, "glyadachiv").sort_values("glyadachiv", ascending=True)
         fig, ax = plt.subplots(figsize=(9, 4.5))
@@ -197,3 +265,25 @@ else:
             st.info("Немає переглядів за обраний період.")
         else:
             st.line_chart(df_misyatsi.set_index("misyats")["pereglyadiv"])
+
+with tab_ai:
+    st.subheader("AI-аналіз відгуку про фільм (схема PR07-C2U)")
+    with st.form("vidhuk"):
+        text = st.text_area("Ваш відгук про фільм", height=130)
+        rozibraty = st.form_submit_button("Розібрати")
+
+    if rozibraty:
+        if not text.strip():
+            st.warning("Введіть текст відгуку перед відправкою.")
+        else:
+            with st.spinner("Аналізую відгук..."):
+                r = analiz_vidhuku(text)
+            if r is None:
+                st.warning("AI-аналіз тимчасово недоступний або відповідь не пройшла перевірку схеми. Решта панелі працює.")
+            else:
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Тональність", r.tonalnist.value)
+                m2.metric("Аудиторія", r.audytoria.value if r.audytoria else "невідомо")
+                m3.metric("Містить спойлер", "Так" if r.mistyt_spoiler else "Ні")
+                st.write("**Теми відгуку:**", ", ".join(r.temy))
+                st.info(f"**Підстава (дослівна цитата):** «{r.pidstava}»")
